@@ -29,10 +29,14 @@ export class YAMLSeq {
 export class Pair {
   constructor(key, value) { this.key = key; this.value = value; }
 }
+const aliasBindings = new WeakMap();
+
 export class Alias {
   constructor(source) { this.source = source; }
   /** The anchored node this alias names, among those that precede it. */
   resolve(document) {
+    const bindings = aliasBindings.get(document);
+    if (bindings?.has(this)) return bindings.get(this);
     const anchored = document?.anchors?.get(this.source);
     return anchored !== undefined && anchored.range[0] < this.range[0] ? anchored : undefined;
   }
@@ -107,6 +111,7 @@ class Parser {
     this.document = document;
     this.pos = 0;
     this.lines = lineTable(source);
+    this.anchorEvents = [];
     this.tagHandles = new Map([["!", "!"], ["!!", TAG_PREFIX]]);
   }
 
@@ -174,6 +179,7 @@ class Parser {
         const begin = ++this.pos;
         while (!isSeparator(this.src[this.pos]) && !FLOW_INDICATORS.includes(this.src[this.pos])) this.pos++;
         props.anchor = this.src.slice(begin, this.pos);
+        props.anchorStart = begin - 1;
         if (props.anchor === "") this.error("BAD_ALIAS", "Anchor name must not be empty", begin - 1);
       } else if (c === "!" && props.tag === undefined) {
         const begin = this.pos;
@@ -197,9 +203,13 @@ class Parser {
   }
   applyProperties(node, props, start) {
     if (props === null) return node;
+    if (node instanceof Alias) {
+      this.error("ALIAS_PROPS", "An alias cannot have an anchor or tag", props.start, props.end);
+      return node;
+    }
     if (props.anchor !== undefined) {
       node.anchor = props.anchor;
-      this.document.anchors.set(props.anchor, node);
+      this.anchorEvents.push({ offset: props.anchorStart, node });
     }
     if (props.tag !== undefined) this.applyTag(node, props.tag, props);
     if (props.start < node.range[0]) node.range[0] = Math.min(node.range[0], start ?? props.start);
@@ -311,7 +321,7 @@ class Parser {
       const alias = new Alias(this.src.slice(begin, this.pos));
       if (alias.source === "") this.error("BAD_ALIAS", "Alias name must not be empty", start);
       this.finish(alias, start, this.pos);
-      if (!this.document.anchors.has(alias.source)) this.error("BAD_ALIAS", `Aliased anchor not found: ${alias.source}`, start, this.pos);
+      this.anchorEvents.push({ offset: start, alias });
       return alias;
     }
     if (c === "[" || c === "{") return this.parseFlowCollection();
@@ -742,6 +752,25 @@ class Parser {
     return this.finish(collection, start, this.pos);
   }
 
+  /** Bind aliases in source order because an anchored collection finishes parsing after its children. */
+  bindAliases() {
+    const { document } = this;
+    const bindings = new WeakMap();
+    aliasBindings.set(document, bindings);
+    this.anchorEvents.sort((left, right) => left.offset - right.offset);
+    for (const { node, alias } of this.anchorEvents) {
+      if (node !== undefined) {
+        document.anchors.set(node.anchor, node);
+      } else {
+        const target = document.anchors.get(alias.source);
+        bindings.set(alias, target);
+        if (target === undefined && alias.source !== "") {
+          this.error("BAD_ALIAS", `Aliased anchor not found: ${alias.source}`, alias.range[0], alias.range[1]);
+        }
+      }
+    }
+  }
+
   // ---- document ----
   parseDocumentContent() {
     const document = this.document;
@@ -770,6 +799,7 @@ class Parser {
     } else if (sawDirective) this.error("MISSING_CHAR", "Missing directives-end indicator line", this.pos);
     const contents = this.parseBlockNode(-1, false, false);
     document.contents = contents;
+    this.bindAliases();
     this.skipToContent();
     if (!this.atEnd()) {
       if (this.src.startsWith("...", this.pos) && this.col(this.pos) === 0) {
@@ -812,7 +842,7 @@ export class Document {
       if (node === null || node === undefined || visiting.has(node)) return 0;
       visiting.add(node);
       let total = 0;
-      if (node instanceof Alias) total = 1 + countAliases(this.anchors.get(node.source), visiting);
+      if (node instanceof Alias) total = 1 + countAliases(node.resolve(this), visiting);
       else if (node instanceof Pair) total = countAliases(node.key, visiting) + countAliases(node.value, visiting);
       else if (isCollection(node)) for (const item of node.items) total += countAliases(item, visiting);
       visiting.delete(node);
@@ -826,7 +856,7 @@ export class Document {
     const project = (node) => {
       if (node === null || node === undefined) return null;
       if (node instanceof Alias) {
-        const source = this.anchors.get(node.source);
+        const source = node.resolve(this);
         if (source === undefined) throw new ReferenceError(`Unresolved alias (the anchor must be set before the alias): ${node.source}`);
         aliasCount += 1;
         if (maxAliasCount >= 0 && aliasCount * Math.max(1, countAliases(source)) > maxAliasCount)
